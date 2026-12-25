@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: optopredict-api
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: CORS_ORIGINS
+        value: https://YOUR-LOVABLE-VERCEL-DOMAIN.vercel.app
+      - key: STORAGE_DIR
+        value: /var/data
+      - key: DANDI_MAX_IMPORT_MB
+        value: "512"
+    disk:
+      name: optopredict-data
+      mountPath: /var/data
+      sizeGB: 10

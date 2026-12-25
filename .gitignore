@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+data/
+storage/
+*.sqlite3
+*.db
+*.nwb
+*.pkl
+*.joblib
+.DS_Store
