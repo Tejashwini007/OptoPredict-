@@ -1,34 +1,55 @@
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from uuid import uuid4
 import json
+import tempfile
 
 import numpy as np
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 from app.config import (
     APP_NAME,
     APP_VERSION,
     CORS_ORIGINS,
-    DATA_DIR,
-    ARTIFACT_DIR,
-    REPORT_DIR,
     MAX_UPLOAD_MB,
     DANDI_MAX_IMPORT_MB,
 )
 from app.db import init_db, fetch_one, fetch_all, execute, now_iso
 from app.schemas import *
 from app.services.nwb_service import inspect_nwb, extract_trace
-from app.services.ml_service import preprocess_trace, train_model, load_model, FEATURES
+from app.services.ml_service import (
+    preprocess_trace,
+    train_model,
+    load_model,
+    FEATURES,
+)
 from app.services.report_service import create_report
 from app.services.dandi_service import (
     list_nwb_assets,
     download_nwb_asset,
     DandiError,
 )
+from app.storage_service import (
+    upload_file,
+    download_file,
+    delete_file,
+)
+
+
+# --------------------------------------------------
+# CONSTANTS
+# --------------------------------------------------
+
+DATA_BUCKET = "opto-datasets"
+ARTIFACT_BUCKET = "opto-artifacts"
+
+# Supabase Free Storage has a limited maximum file size.
+# Keep direct NWB uploads below that limit.
+DIRECT_UPLOAD_LIMIT_MB = min(MAX_UPLOAD_MB, 45)
 
 
 # --------------------------------------------------
@@ -58,24 +79,83 @@ app.add_middleware(
 
 
 # --------------------------------------------------
+# TEMPORARY FILE HELPERS
+# --------------------------------------------------
+
+@contextmanager
+def local_dataset_path(row):
+    """
+    Provides a temporary local NWB path.
+
+    DANDI datasets are downloaded from DANDI.
+    Uploaded datasets are downloaded from Supabase Storage.
+    """
+
+    metadata = json.loads(row["metadata"])
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+
+        target = Path(temp_dir) / "dataset.nwb"
+
+        if metadata.get("source") == "DANDI":
+
+            download_nwb_asset(
+                metadata["dandiset_id"],
+                metadata["dandi_version"],
+                metadata["dandi_asset_id"],
+                target,
+                DANDI_MAX_IMPORT_MB,
+            )
+
+        else:
+
+            download_file(
+                DATA_BUCKET,
+                row["path"],
+                str(target),
+            )
+
+        yield target
+
+
+@contextmanager
+def local_storage_file(bucket, storage_path, suffix):
+    """
+    Downloads a stored artifact to a temporary local file.
+    """
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+
+        target = Path(temp_dir) / f"artifact{suffix}"
+
+        download_file(
+            bucket,
+            storage_path,
+            str(target),
+        )
+
+        yield target
+
+
+# --------------------------------------------------
 # DATASET HELPERS
 # --------------------------------------------------
 
 def dataset_dict(row):
+
+    metadata = json.loads(row["metadata"])
+
     return {
-        **json.loads(row["metadata"]),
+        **metadata,
         "id": row["id"],
         "name": row["name"],
-        "size_bytes": (
-            Path(row["path"]).stat().st_size
-            if Path(row["path"]).exists()
-            else None
-        ),
+        "size_bytes": metadata.get("size_bytes"),
         "uploaded_at": row["uploaded_at"],
     }
 
 
 def get_dataset(dataset_id):
+
     row = fetch_one(
         "SELECT * FROM datasets WHERE id=?",
         (dataset_id,),
@@ -93,6 +173,7 @@ def get_dataset(dataset_id):
 
 @app.get("/health", response_model=HealthStatus)
 def health():
+
     return {
         "status": "ok",
         "version": APP_VERSION,
@@ -105,6 +186,7 @@ def health():
 
 @app.get("/datasets", response_model=list[DatasetSummary])
 def list_datasets():
+
     rows = fetch_all(
         "SELECT * FROM datasets ORDER BY uploaded_at DESC"
     )
@@ -122,40 +204,57 @@ async def upload_dataset(file: UploadFile = File(...)):
         )
 
     dataset_id = str(uuid4())
-    target = DATA_DIR / f"{dataset_id}.nwb"
+    storage_path = f"datasets/{dataset_id}.nwb"
     size = 0
 
     try:
-        with target.open("wb") as out:
 
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
+        with tempfile.TemporaryDirectory() as temp_dir:
 
-                if size > MAX_UPLOAD_MB * 1024 * 1024:
-                    raise HTTPException(
-                        413,
-                        f"Upload exceeds {MAX_UPLOAD_MB} MB limit.",
-                    )
+            target = Path(temp_dir) / "dataset.nwb"
 
-                out.write(chunk)
+            with target.open("wb") as out:
 
-        metadata = inspect_nwb(str(target))
+                while chunk := await file.read(1024 * 1024):
 
-        meta = {
-            key: metadata.get(key)
-            for key in [
-                "session_id",
-                "subject_id",
-                "n_rois",
-                "n_trials",
-                "sampling_rate_hz",
-                "duration_s",
-            ]
-        }
+                    size += len(chunk)
 
-        meta["n_trials"] = len(
-            metadata.get("stimulation_epochs", [])
-        )
+                    if size > DIRECT_UPLOAD_LIMIT_MB * 1024 * 1024:
+                        raise HTTPException(
+                            413,
+                            f"Direct NWB uploads are limited to "
+                            f"{DIRECT_UPLOAD_LIMIT_MB} MB. "
+                            "For larger datasets, use DANDI import.",
+                        )
+
+                    out.write(chunk)
+
+            metadata = inspect_nwb(str(target))
+
+            meta = {
+                key: metadata.get(key)
+                for key in [
+                    "session_id",
+                    "subject_id",
+                    "n_rois",
+                    "n_trials",
+                    "sampling_rate_hz",
+                    "duration_s",
+                ]
+            }
+
+            meta["n_trials"] = len(
+                metadata.get("stimulation_epochs", [])
+            )
+
+            meta["size_bytes"] = size
+            meta["source"] = "UPLOAD"
+
+            upload_file(
+                DATA_BUCKET,
+                storage_path,
+                str(target),
+            )
 
         execute(
             """
@@ -164,8 +263,8 @@ async def upload_dataset(file: UploadFile = File(...)):
             """,
             (
                 dataset_id,
-                file.filename,
-                str(target),
+                Path(file.filename).name,
+                storage_path,
                 json.dumps(meta),
                 now_iso(),
             ),
@@ -179,15 +278,22 @@ async def upload_dataset(file: UploadFile = File(...)):
         )
 
     except HTTPException:
-        target.unlink(missing_ok=True)
         raise
 
     except Exception as e:
-        target.unlink(missing_ok=True)
+
+        try:
+            delete_file(DATA_BUCKET, storage_path)
+        except Exception:
+            pass
+
         raise HTTPException(
             422,
-            f"Could not read this NWB file: {e}",
+            f"Could not upload or read this NWB file: {e}",
         )
+
+    finally:
+        await file.close()
 
 
 # --------------------------------------------------
@@ -199,7 +305,9 @@ def list_dandi_assets(
     dandiset_id: str = "001528",
     version: str = "draft",
 ):
+
     try:
+
         assets = list_nwb_assets(dandiset_id, version)
 
         return {
@@ -225,39 +333,44 @@ def import_dandi_dataset(req: DandiImportRequest):
     )
 
     dataset_id = str(uuid4())
-    target = DATA_DIR / f"{dataset_id}.nwb"
 
     try:
-        size, filename = download_nwb_asset(
-            req.dandiset_id,
-            req.version,
-            req.asset_id,
-            target,
-            limit_mb,
-        )
 
-        metadata = inspect_nwb(str(target))
+        with tempfile.TemporaryDirectory() as temp_dir:
 
-        meta = {
-            key: metadata.get(key)
-            for key in [
-                "session_id",
-                "subject_id",
-                "n_rois",
-                "n_trials",
-                "sampling_rate_hz",
-                "duration_s",
-            ]
-        }
+            target = Path(temp_dir) / "dataset.nwb"
 
-        meta["n_trials"] = len(
-            metadata.get("stimulation_epochs", [])
-        )
+            size, filename = download_nwb_asset(
+                req.dandiset_id,
+                req.version,
+                req.asset_id,
+                target,
+                limit_mb,
+            )
 
-        meta["source"] = "DANDI"
-        meta["dandiset_id"] = req.dandiset_id.zfill(6)
-        meta["dandi_version"] = req.version
-        meta["dandi_asset_id"] = req.asset_id
+            metadata = inspect_nwb(str(target))
+
+            meta = {
+                key: metadata.get(key)
+                for key in [
+                    "session_id",
+                    "subject_id",
+                    "n_rois",
+                    "n_trials",
+                    "sampling_rate_hz",
+                    "duration_s",
+                ]
+            }
+
+            meta["n_trials"] = len(
+                metadata.get("stimulation_epochs", [])
+            )
+
+            meta["size_bytes"] = size
+            meta["source"] = "DANDI"
+            meta["dandiset_id"] = req.dandiset_id.zfill(6)
+            meta["dandi_version"] = req.version
+            meta["dandi_asset_id"] = req.asset_id
 
         execute(
             """
@@ -267,7 +380,7 @@ def import_dandi_dataset(req: DandiImportRequest):
             (
                 dataset_id,
                 filename,
-                str(target),
+                "dandi",
                 json.dumps(meta),
                 now_iso(),
             ),
@@ -281,11 +394,9 @@ def import_dandi_dataset(req: DandiImportRequest):
         )
 
     except DandiError as e:
-        target.unlink(missing_ok=True)
         raise HTTPException(422, str(e))
 
     except Exception as e:
-        target.unlink(missing_ok=True)
         raise HTTPException(
             422,
             f"Could not import or inspect this DANDI NWB asset: {e}",
@@ -304,33 +415,40 @@ def dataset_detail(dataset_id: str):
 
     row = get_dataset(dataset_id)
 
-    meta = inspect_nwb(row["path"])
+    try:
 
-    stimulation_epochs = meta.get(
-        "stimulation_epochs",
-        [],
-    )
+        with local_dataset_path(row) as target:
 
-    stored_meta = json.loads(row["metadata"])
-    stored_meta["n_trials"] = len(stimulation_epochs)
+            meta = inspect_nwb(str(target))
 
-    execute(
-        "UPDATE datasets SET metadata=? WHERE id=?",
-        (
-            json.dumps(stored_meta),
-            dataset_id,
-        ),
-    )
+        stimulation_epochs = meta.get(
+            "stimulation_epochs",
+            [],
+        )
 
-    row = get_dataset(dataset_id)
+        stored_meta = json.loads(row["metadata"])
+        stored_meta["n_trials"] = len(stimulation_epochs)
 
-    return {
-        **dataset_dict(row),
-        "description": meta.get("description"),
-        "rois": meta["rois"],
-        "stimulation_epochs": stimulation_epochs,
-        "series": meta.get("series", []),
-    }
+        execute(
+            "UPDATE datasets SET metadata=? WHERE id=?",
+            (
+                json.dumps(stored_meta),
+                dataset_id,
+            ),
+        )
+
+        row = get_dataset(dataset_id)
+
+        return {
+            **dataset_dict(row),
+            "description": meta.get("description"),
+            "rois": meta["rois"],
+            "stimulation_epochs": stimulation_epochs,
+            "series": meta.get("series", []),
+        }
+
+    except Exception as e:
+        raise HTTPException(422, str(e))
 
 
 # --------------------------------------------------
@@ -344,8 +462,14 @@ def dataset_detail(dataset_id: str):
 def delete_dataset(dataset_id: str):
 
     row = get_dataset(dataset_id)
+    metadata = json.loads(row["metadata"])
 
-    Path(row["path"]).unlink(missing_ok=True)
+    if metadata.get("source") != "DANDI":
+
+        delete_file(
+            DATA_BUCKET,
+            row["path"],
+        )
 
     prep_rows = fetch_all(
         "SELECT id,result_path FROM preprocessing WHERE dataset_id=?",
@@ -355,17 +479,29 @@ def delete_dataset(dataset_id: str):
     for prep in prep_rows:
 
         if prep.get("result_path"):
-            Path(prep["result_path"]).unlink(missing_ok=True)
+
+            delete_file(
+                ARTIFACT_BUCKET,
+                prep["result_path"],
+            )
 
         model_rows = fetch_all(
-            "SELECT id,artifact_path FROM models WHERE preprocessing_run_id=?",
+            """
+            SELECT id,artifact_path
+            FROM models
+            WHERE preprocessing_run_id=?
+            """,
             (prep["id"],),
         )
 
         for model in model_rows:
 
             if model.get("artifact_path"):
-                Path(model["artifact_path"]).unlink(missing_ok=True)
+
+                delete_file(
+                    ARTIFACT_BUCKET,
+                    model["artifact_path"],
+                )
 
             execute(
                 "DELETE FROM predictions WHERE model_id=?",
@@ -401,10 +537,13 @@ def dataset_trace(dataset_id: str, roi_id: str):
     row = get_dataset(dataset_id)
 
     try:
-        t, y = extract_trace(
-            row["path"],
-            roi_id,
-        )
+
+        with local_dataset_path(row) as target:
+
+            t, y = extract_trace(
+                str(target),
+                roi_id,
+            )
 
         trace_config = {
             "baseline_method": "percentile",
@@ -450,6 +589,7 @@ def list_preprocessing():
 
 
 def prep_public(row):
+
     return {
         "id": row["id"],
         "dataset_id": row["dataset_id"],
@@ -504,80 +644,79 @@ def create_preprocessing(req: PreprocessingRequest):
                 "Set normalization='none'; SVR scales input features internally."
             )
 
-        meta = inspect_nwb(ds["path"])
-        epochs = meta["stimulation_epochs"]
+        with local_dataset_path(ds) as target:
 
-        if not epochs:
-            raise ValueError(
-                "No stimulation epochs were found in NWB interval tables. "
-                "Add/verify stimulation annotations before preprocessing."
-            )
+            meta = inspect_nwb(str(target))
+            epochs = meta["stimulation_epochs"]
 
-        rows = []
-
-        for roi in meta["rois"]:
-
-            t, signal = extract_trace(
-                ds["path"],
-                roi["id"],
-            )
-
-            t_arr = np.asarray(t, dtype=float)
-
-            for ep in epochs:
-
-                start = float(ep["start_s"])
-                stop = float(ep["stop_s"])
-
-                try:
-                    processed = preprocess_trace(
-                        t,
-                        signal,
-                        [ep],
-                        config,
-                    )
-
-                except ValueError:
-                    continue
-
-                # Measure response in a fixed window AFTER
-                # stimulation ends. This measures peak
-                # post-stimulation ΔF/F consistently across
-                # different stimulation durations.
-                mask = (
-                    (t_arr >= stop)
-                    & (
-                        t_arr
-                        <= stop + config["post_stimulus_s"]
-                    )
+            if not epochs:
+                raise ValueError(
+                    "No stimulation epochs were found in NWB interval tables. "
+                    "Add/verify stimulation annotations before preprocessing."
                 )
 
-                if not np.any(mask):
-                    continue
+            rows = []
 
-                response_values = processed[mask]
+            for roi in meta["rois"]:
 
-                if not np.all(np.isfinite(response_values)):
-                    continue
+                t, signal = extract_trace(
+                    str(target),
+                    roi["id"],
+                )
 
-                params = {
-                    key: ep.get(key)
-                    for key in FEATURES
-                }
+                t_arr = np.asarray(t, dtype=float)
 
-                if params.get("duration_s") is None:
-                    params["duration_s"] = stop - start
+                for ep in epochs:
 
-                rows.append({
-                    **params,
-                    "target_dff": float(
-                        np.max(response_values)
-                    ),
-                    "group_id": (
-                        f"{round(start, 6)}_{round(stop, 6)}"
-                    ),
-                    "roi_id": roi["id"],
-                })
+                    start = float(ep["start_s"])
+                    stop = float(ep["stop_s"])
+
+                    try:
+
+                        processed = preprocess_trace(
+                            t,
+                            signal,
+                            [ep],
+                            config,
+                        )
+
+                    except ValueError:
+                        continue
+
+                    mask = (
+                        (t_arr >= stop)
+                        & (
+                            t_arr
+                            <= stop + config["post_stimulus_s"]
+                        )
+                    )
+
+                    if not np.any(mask):
+                        continue
+
+                    response_values = processed[mask]
+
+                    if not np.all(np.isfinite(response_values)):
+                        continue
+
+                    params = {
+                        key: ep.get(key)
+                        for key in FEATURES
+                    }
+
+                    if params.get("duration_s") is None:
+                        params["duration_s"] = stop - start
+
+                    rows.append({
+                        **params,
+                        "target_dff": float(
+                            np.max(response_values)
+                        ),
+                        "group_id": (
+                            f"{round(start, 6)}_{round(stop, 6)}"
+                        ),
+                        "roi_id": roi["id"],
+                    })
 
         rows = [
             row
@@ -592,13 +731,6 @@ def create_preprocessing(req: PreprocessingRequest):
                 f"Only {len(rows)} labelled ROI-by-stimulation "
                 "samples were extracted; at least 12 are required for training."
             )
-
-        result_path = ARTIFACT_DIR / f"prep_{rid}.json"
-
-        result_path.write_text(
-            json.dumps(rows),
-            encoding="utf-8",
-        )
 
         available_features = [
             feature
@@ -618,6 +750,23 @@ def create_preprocessing(req: PreprocessingRequest):
             }) > 1
         ]
 
+        storage_path = f"preprocessing/prep_{rid}.json"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+
+            result_path = Path(temp_dir) / "preprocessing.json"
+
+            result_path.write_text(
+                json.dumps(rows),
+                encoding="utf-8",
+            )
+
+            upload_file(
+                ARTIFACT_BUCKET,
+                storage_path,
+                str(result_path),
+            )
+
         execute(
             """
             UPDATE preprocessing
@@ -628,7 +777,7 @@ def create_preprocessing(req: PreprocessingRequest):
             WHERE id=?
             """,
             (
-                str(result_path),
+                storage_path,
                 len(rows),
                 len(varying_features),
                 rid,
@@ -675,6 +824,7 @@ def list_models():
 
 
 def model_public(row):
+
     return {
         "id": row["id"],
         "name": row["name"],
@@ -743,28 +893,42 @@ def train(req: TrainRequest):
                 "Only completed preprocessing runs can be used for training."
             )
 
-        rows = json.loads(
-            Path(prep["result_path"]).read_text(
-                encoding="utf-8"
+        artifact_storage_path = f"models/model_{mid}.joblib"
+
+        with local_storage_file(
+            ARTIFACT_BUCKET,
+            prep["result_path"],
+            ".json",
+        ) as prep_path:
+
+            rows = json.loads(
+                prep_path.read_text(encoding="utf-8")
             )
-        )
 
-        artifact = ARTIFACT_DIR / f"model_{mid}.joblib"
+            with tempfile.TemporaryDirectory() as temp_dir:
 
-        (
-            metrics,
-            observed,
-            predicted,
-            importances,
-        ) = train_model(
-            rows,
-            req.algorithm,
-            params,
-            req.test_size,
-            req.random_seed,
-            req.cv_folds,
-            artifact,
-        )
+                artifact = Path(temp_dir) / f"model_{mid}.joblib"
+
+                (
+                    metrics,
+                    observed,
+                    predicted,
+                    importances,
+                ) = train_model(
+                    rows,
+                    req.algorithm,
+                    params,
+                    req.test_size,
+                    req.random_seed,
+                    req.cv_folds,
+                    artifact,
+                )
+
+                upload_file(
+                    ARTIFACT_BUCKET,
+                    artifact_storage_path,
+                    str(artifact),
+                )
 
         execute(
             """
@@ -777,7 +941,7 @@ def train(req: TrainRequest):
             WHERE id=?
             """,
             (
-                str(artifact),
+                artifact_storage_path,
                 json.dumps(metrics),
                 (
                     json.dumps(importances)
@@ -893,11 +1057,7 @@ def predict(req: PredictionRequest):
             "Model not found",
         )
 
-    if (
-        row["status"] != "completed"
-        or not row["artifact_path"]
-        or not Path(row["artifact_path"]).exists()
-    ):
+    if row["status"] != "completed" or not row["artifact_path"]:
         raise HTTPException(
             409,
             "Only completed models can generate predictions.",
@@ -905,31 +1065,35 @@ def predict(req: PredictionRequest):
 
     try:
 
-        model, feature_names = load_model(
-            row["artifact_path"]
-        )
+        with local_storage_file(
+            ARTIFACT_BUCKET,
+            row["artifact_path"],
+            ".joblib",
+        ) as artifact:
 
-        stim = req.stimulation.model_dump()
+            model, feature_names = load_model(str(artifact))
 
-        missing = [
-            name
-            for name in feature_names
-            if name not in stim
-        ]
+            stim = req.stimulation.model_dump()
 
-        if missing:
-            raise ValueError(
-                f"Prediction request is missing model features: {missing}"
+            missing = [
+                name
+                for name in feature_names
+                if name not in stim
+            ]
+
+            if missing:
+                raise ValueError(
+                    f"Prediction request is missing model features: {missing}"
+                )
+
+            x = np.asarray(
+                [[float(stim[name]) for name in feature_names]],
+                dtype=float,
             )
 
-        x = np.asarray(
-            [[float(stim[name]) for name in feature_names]],
-            dtype=float,
-        )
-
-        peak = float(
-            model.predict(x)[0]
-        )
+            peak = float(
+                model.predict(x)[0]
+            )
 
         if not np.isfinite(peak):
             raise ValueError(
@@ -1006,22 +1170,30 @@ def create_report_endpoint(req: ReportRequest):
                 f"Model {mid} not found.",
             )
 
-        models.append(
-            model_public(row)
-        )
+        models.append(model_public(row))
 
     rid = str(uuid4())
     created = now_iso()
-    suffix = req.format
-    path = REPORT_DIR / f"{rid}.{suffix}"
+    storage_path = f"reports/{rid}.{req.format}"
 
     try:
-        create_report(
-            path,
-            req.format,
-            req.title,
-            models,
-        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+
+            path = Path(temp_dir) / f"{rid}.{req.format}"
+
+            create_report(
+                path,
+                req.format,
+                req.title,
+                models,
+            )
+
+            upload_file(
+                ARTIFACT_BUCKET,
+                storage_path,
+                str(path),
+            )
 
     except Exception as e:
         raise HTTPException(
@@ -1041,7 +1213,7 @@ def create_report_endpoint(req: ReportRequest):
             req.title,
             created,
             req.format,
-            str(path),
+            storage_path,
         ),
     )
 
@@ -1084,13 +1256,35 @@ def download_report(report_id: str):
         (report_id,),
     )
 
-    if not row or not Path(row["path"]).exists():
+    if not row:
         raise HTTPException(
             404,
             "Report not found.",
         )
 
-    return FileResponse(
-        row["path"],
-        filename=Path(row["path"]).name,
-    )
+    temp_dir = tempfile.TemporaryDirectory()
+
+    try:
+
+        path = Path(temp_dir.name) / f"{report_id}.{row['format']}"
+
+        download_file(
+            ARTIFACT_BUCKET,
+            row["path"],
+            str(path),
+        )
+
+        return FileResponse(
+            path,
+            filename=path.name,
+            background=BackgroundTask(temp_dir.cleanup),
+        )
+
+    except Exception as e:
+
+        temp_dir.cleanup()
+
+        raise HTTPException(
+            404,
+            f"Could not retrieve report: {e}",
+        )
